@@ -1,0 +1,853 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Create app
+        run: |
+          flutter create --platforms=android --org lk.personal --project-name my_scanner app
+          cd app
+          flutter pub add google_mlkit_document_scanner:^0.6.1 share_plus:^13.3.1 path_provider archive:^4.0.0 google_mlkit_text_recognition open_filex image_picker geolocator gal image
+          flutter pub add dev:flutter_launcher_icons
+          printf '%s\n' '-dontwarn com.google.mlkit.vision.text.**' > android/app/proguard-rules.pro
+          sed -i 's/android:label="my_scanner"/android:label="Ultra Scanner"/' android/app/src/main/AndroidManifest.xml
+          rm -rf test
+          m=android/app/src/main/AndroidManifest.xml
+          sed -i 's|<application|<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/><uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/><uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/><application android:requestLegacyExternalStorage="true"|' "$m"
+
+      - name: Make logo
+        run: |
+          pip install pillow
+          cd app
+          cat > icon.py <<'EOF'
+          from PIL import Image, ImageDraw
+
+          S = 2048
+
+          def art():
+              layer = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+              d = ImageDraw.Draw(layer)
+              d.polygon([(660, 520), (1180, 520), (1388, 728), (1388, 1528), (660, 1528)], fill='white')
+              d.polygon([(1180, 520), (1180, 728), (1388, 728)], fill=(180, 200, 255, 255))
+              for y, right in ((820, 1260), (940, 1200), (1250, 1260), (1370, 1100)):
+                  d.rounded_rectangle([770, y, right, y + 52], 26, fill=(90, 110, 190, 255))
+              d.rounded_rectangle([520, 1070, 1528, 1134], 32, fill=(0, 229, 255, 255))
+              for x, dx in ((480, 1), (1568, -1)):
+                  for y, dy in ((400, 1), (1648, -1)):
+                      for box in ((x, y, x + dx * 240, y + dy * 70), (x, y, x + dx * 70, y + dy * 240)):
+                          d.rounded_rectangle([min(box[0], box[2]), min(box[1], box[3]),
+                                               max(box[0], box[2]), max(box[1], box[3])], 30, fill='white')
+              return layer
+
+          top, bottom = (24, 119, 255), (98, 36, 214)
+          background = Image.new('RGBA', (S, S))
+          pen = ImageDraw.Draw(background)
+          for y in range(S):
+              t = y / S
+              pen.line([(0, y), (S, y)], fill=tuple(round(a + (b - a) * t) for a, b in zip(top, bottom)) + (255,))
+
+          fg = art()
+          Image.alpha_composite(background, fg).resize((1024, 1024), Image.LANCZOS).save('icon.png')
+          fg.resize((1024, 1024), Image.LANCZOS).save('icon_fg.png')
+          background.resize((1024, 1024), Image.LANCZOS).save('icon_bg.png')
+          EOF
+          python3 icon.py
+          cat > flutter_launcher_icons.yaml <<'EOF'
+          flutter_launcher_icons:
+            android: true
+            image_path: icon.png
+            adaptive_icon_background: icon_bg.png
+            adaptive_icon_foreground: icon_fg.png
+          EOF
+          dart run flutter_launcher_icons
+
+      - name: Write app code
+        run: |
+          cat > app/lib/export.dart <<'EOF'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'dart:math';
+          import 'dart:typed_data';
+
+          import 'package:archive/archive.dart';
+          import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+
+          const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+          const relBase = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+          const ctBase = 'application/vnd.openxmlformats-officedocument';
+          const nsA = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+          const nsP = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+          const nsW = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+          const nsS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+          const nsWp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
+          const nsPic = 'http://schemas.openxmlformats.org/drawingml/2006/picture';
+          const nsPkg = 'http://schemas.openxmlformats.org/package/2006/relationships';
+
+          const emptyTree = '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>';
+
+          String esc(String s) => s
+              .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '')
+              .replaceAll('&', '&amp;')
+              .replaceAll('<', '&lt;')
+              .replaceAll('>', '&gt;')
+              .replaceAll('"', '&quot;');
+
+          String rels(List<List<String>> items) {
+            final body = items
+                .map((r) => '<Relationship Id="${r[0]}" Type="$relBase/${r[1]}" Target="${r[2]}"/>')
+                .join();
+            return '$head<Relationships xmlns="$nsPkg">$body</Relationships>';
+          }
+
+          String contentTypes(Map<String, String> parts) {
+            final body = parts.entries
+                .map((e) => '<Override PartName="/${e.key}" ContentType="$ctBase.${e.value}+xml"/>')
+                .join();
+            return '$head<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Default Extension="jpg" ContentType="image/jpeg"/>$body</Types>';
+          }
+
+          Future<void> writeZip(String path, Map<String, Object> parts) async {
+            final archive = Archive();
+            parts.forEach((name, data) {
+              final bytes = data is String ? utf8.encode(data) : data as List<int>;
+              archive.addFile(ArchiveFile(name, bytes.length, bytes));
+            });
+            await File(path).writeAsBytes(ZipEncoder().encode(archive));
+          }
+
+          Point<int> jpegSize(Uint8List b) {
+            var i = 2;
+            while (i + 9 < b.length) {
+              if (b[i] != 0xFF) {
+                i++;
+                continue;
+              }
+              final m = b[i + 1];
+              if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+                return Point((b[i + 7] << 8) | b[i + 8], (b[i + 5] << 8) | b[i + 6]);
+              }
+              if (m == 0xFF) {
+                i++;
+              } else if (m == 0x01 || (m >= 0xD0 && m <= 0xD9)) {
+                i += 2;
+              } else {
+                i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+              }
+            }
+            return const Point(1000, 1414);
+          }
+
+          Point<int> fit(Point<int> size, int maxW, int maxH) {
+            final scale = min(maxW / size.x, maxH / size.y);
+            return Point((size.x * scale).round(), (size.y * scale).round());
+          }
+
+          String picture(String tag, String blip, int id, int x, int y, Point<int> s) {
+            return '<$tag:nvPicPr><$tag:cNvPr id="$id" name="Page $id"/><$tag:cNvPicPr/>'
+                '${tag == 'p' ? '<p:nvPr/>' : ''}</$tag:nvPicPr>'
+                '<$tag:blipFill><a:blip r:embed="$blip"/><a:stretch><a:fillRect/></a:stretch></$tag:blipFill>'
+                '<$tag:spPr><a:xfrm><a:off x="$x" y="$y"/><a:ext cx="${s.x}" cy="${s.y}"/></a:xfrm>'
+                '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></$tag:spPr>';
+          }
+
+          Future<void> writeDocx(String path, String body, Map<String, Object> media, List<List<String>> links) async {
+            await writeZip(path, {
+              '[Content_Types].xml': contentTypes({'word/document.xml': 'wordprocessingml.document.main'}),
+              '_rels/.rels': rels([['rId1', 'officeDocument', 'word/document.xml']]),
+              'word/document.xml': '$head<w:document xmlns:w="$nsW" xmlns:r="$relBase" xmlns:wp="$nsWp" '
+                  'xmlns:a="$nsA" xmlns:pic="$nsPic"><w:body>$body'
+                  '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+                  '<w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720" w:header="0" w:footer="0" w:gutter="0"/>'
+                  '</w:sectPr></w:body></w:document>',
+              'word/_rels/document.xml.rels': rels(links),
+              ...media,
+            });
+          }
+
+          Future<void> wordImages(String path, List<String> pages) async {
+            final body = StringBuffer();
+            final media = <String, Object>{};
+            final links = <List<String>>[];
+            for (var i = 0; i < pages.length; i++) {
+              final n = i + 1;
+              final bytes = await File(pages[i]).readAsBytes();
+              final s = fit(jpegSize(bytes), 6600000, 9500000);
+              media['word/media/image$n.jpg'] = bytes;
+              links.add(['rId$n', 'image', 'media/image$n.jpg']);
+              body.write('<w:p><w:pPr>${i > 0 ? '<w:pageBreakBefore/>' : ''}<w:jc w:val="center"/></w:pPr><w:r><w:drawing>'
+                  '<wp:inline><wp:extent cx="${s.x}" cy="${s.y}"/><wp:docPr id="$n" name="Page $n"/>'
+                  '<a:graphic><a:graphicData uri="$nsPic"><pic:pic>'
+                  '${picture('pic', 'rId$n', n, 0, 0, s)}'
+                  '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>');
+            }
+            await writeDocx(path, body.toString(), media, links);
+          }
+
+          Future<List<RecognizedText>> readText(List<String> pages) async {
+            final reader = TextRecognizer(script: TextRecognitionScript.latin);
+            try {
+              final out = <RecognizedText>[];
+              for (final p in pages) {
+                out.add(await reader.processImage(InputImage.fromFilePath(p)));
+              }
+              return out;
+            } finally {
+              await reader.close();
+            }
+          }
+
+          Future<void> wordText(String path, List<String> pages) async {
+            final texts = await readText(pages);
+            final body = StringBuffer();
+            for (var i = 0; i < texts.length; i++) {
+              if (i > 0) body.write('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
+              for (final block in texts[i].blocks) {
+                for (final line in block.lines) {
+                  body.write('<w:p><w:r><w:t xml:space="preserve">${esc(line.text)}</w:t></w:r></w:p>');
+                }
+                body.write('<w:p/>');
+              }
+            }
+            await writeDocx(path, body.toString(), {}, []);
+          }
+
+          String column(int i) =>
+              i < 26 ? String.fromCharCode(65 + i) : column(i ~/ 26 - 1) + column(i % 26);
+
+          List<List<String>> toRows(RecognizedText text) {
+            final lines = [for (final b in text.blocks) ...b.lines];
+            if (lines.isEmpty) return [];
+            final width = lines.map((l) => l.boundingBox.right).reduce(max);
+            final lefts = lines.map((l) => l.boundingBox.left).toList()..sort();
+            final columns = <double>[lefts.first];
+            for (final x in lefts) {
+              if (x - columns.last > width * 0.08) columns.add(x);
+            }
+            lines.sort((a, b) => a.boundingBox.center.dy.compareTo(b.boundingBox.center.dy));
+            final groups = <List<TextLine>>[];
+            for (final line in lines) {
+              final sameRow = groups.isNotEmpty &&
+                  (line.boundingBox.center.dy - groups.last.first.boundingBox.center.dy).abs() <
+                      line.boundingBox.height * 0.6;
+              if (sameRow) {
+                groups.last.add(line);
+              } else {
+                groups.add([line]);
+              }
+            }
+            return groups.map((group) {
+              group.sort((a, b) => a.boundingBox.left.compareTo(b.boundingBox.left));
+              final row = List.filled(columns.length, '');
+              for (final line in group) {
+                final c = max(0, columns.lastIndexWhere((x) => x <= line.boundingBox.left));
+                row[c] = '${row[c]} ${line.text}'.trim();
+              }
+              return row;
+            }).toList();
+          }
+
+          Future<void> excel(String path, List<String> pages) async {
+            final texts = await readText(pages);
+            final number = RegExp(r'^-?(0|[1-9]\d{0,11})(\.\d+)?$');
+            final parts = <String, Object>{};
+            final types = {'xl/workbook.xml': 'spreadsheetml.sheet.main'};
+            final links = <List<String>>[];
+            final sheets = StringBuffer();
+            for (var i = 0; i < texts.length; i++) {
+              final n = i + 1;
+              final data = StringBuffer();
+              final rows = toRows(texts[i]);
+              for (var r = 0; r < rows.length; r++) {
+                data.write('<row r="${r + 1}">');
+                for (var c = 0; c < rows[r].length; c++) {
+                  final v = rows[r][c];
+                  if (v.isEmpty) continue;
+                  final ref = '${column(c)}${r + 1}';
+                  data.write(number.hasMatch(v)
+                      ? '<c r="$ref"><v>$v</v></c>'
+                      : '<c r="$ref" t="inlineStr"><is><t>${esc(v)}</t></is></c>');
+                }
+                data.write('</row>');
+              }
+              parts['xl/worksheets/sheet$n.xml'] =
+                  '$head<worksheet xmlns="$nsS"><sheetFormatPr defaultColWidth="20" defaultRowHeight="15"/>'
+                  '<sheetData>$data</sheetData></worksheet>';
+              types['xl/worksheets/sheet$n.xml'] = 'spreadsheetml.worksheet';
+              links.add(['rId$n', 'worksheet', 'worksheets/sheet$n.xml']);
+              sheets.write('<sheet name="Page $n" sheetId="$n" r:id="rId$n"/>');
+            }
+            await writeZip(path, {
+              '[Content_Types].xml': contentTypes(types),
+              '_rels/.rels': rels([['rId1', 'officeDocument', 'xl/workbook.xml']]),
+              'xl/workbook.xml': '$head<workbook xmlns="$nsS" xmlns:r="$relBase"><sheets>$sheets</sheets></workbook>',
+              'xl/_rels/workbook.xml.rels': rels(links),
+              ...parts,
+            });
+          }
+
+          String theme() {
+            const colors = {
+              'dk1': '000000', 'lt1': 'FFFFFF', 'dk2': '1F497D', 'lt2': 'EEECE1',
+              'accent1': '4F81BD', 'accent2': 'C0504D', 'accent3': '9BBB59', 'accent4': '8064A2',
+              'accent5': '4BACC6', 'accent6': 'F79646', 'hlink': '0000FF', 'folHlink': '800080',
+            };
+            final scheme = colors.entries.map((e) => '<a:${e.key}><a:srgbClr val="${e.value}"/></a:${e.key}>').join();
+            const font = '<a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/>';
+            const fill = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>';
+            const line = '<a:ln w="9525">$fill</a:ln>';
+            const effect = '<a:effectStyle><a:effectLst/></a:effectStyle>';
+            return '$head<a:theme xmlns:a="$nsA" name="Office"><a:themeElements>'
+                '<a:clrScheme name="Office">$scheme</a:clrScheme>'
+                '<a:fontScheme name="Office"><a:majorFont>$font</a:majorFont><a:minorFont>$font</a:minorFont></a:fontScheme>'
+                '<a:fmtScheme name="Office"><a:fillStyleLst>$fill$fill$fill</a:fillStyleLst>'
+                '<a:lnStyleLst>$line$line$line</a:lnStyleLst>'
+                '<a:effectStyleLst>$effect$effect$effect</a:effectStyleLst>'
+                '<a:bgFillStyleLst>$fill$fill$fill</a:bgFillStyleLst></a:fmtScheme>'
+                '</a:themeElements></a:theme>';
+          }
+
+          Future<void> powerPoint(String path, List<String> pages) async {
+            const w = 7560000, h = 10692000;
+            final parts = <String, Object>{};
+            final types = {
+              'ppt/presentation.xml': 'presentationml.presentation.main',
+              'ppt/slideMasters/slideMaster1.xml': 'presentationml.slideMaster',
+              'ppt/slideLayouts/slideLayout1.xml': 'presentationml.slideLayout',
+              'ppt/theme/theme1.xml': 'theme',
+            };
+            final links = <List<String>>[
+              ['rId1', 'slideMaster', 'slideMasters/slideMaster1.xml'],
+            ];
+            final ids = StringBuffer();
+            for (var i = 0; i < pages.length; i++) {
+              final n = i + 1;
+              final bytes = await File(pages[i]).readAsBytes();
+              final s = fit(jpegSize(bytes), w, h);
+              parts['ppt/media/image$n.jpg'] = bytes;
+              parts['ppt/slides/slide$n.xml'] = '$head<p:sld xmlns:a="$nsA" xmlns:r="$relBase" xmlns:p="$nsP">'
+                  '<p:cSld><p:spTree>$emptyTree<p:pic>'
+                  '${picture('p', 'rId2', 2, (w - s.x) ~/ 2, (h - s.y) ~/ 2, s)}'
+                  '</p:pic></p:spTree></p:cSld></p:sld>';
+              parts['ppt/slides/_rels/slide$n.xml.rels'] = rels([
+                ['rId1', 'slideLayout', '../slideLayouts/slideLayout1.xml'],
+                ['rId2', 'image', '../media/image$n.jpg'],
+              ]);
+              types['ppt/slides/slide$n.xml'] = 'presentationml.slide';
+              links.add(['rId${n + 1}', 'slide', 'slides/slide$n.xml']);
+              ids.write('<p:sldId id="${255 + n}" r:id="rId${n + 1}"/>');
+            }
+            await writeZip(path, {
+              '[Content_Types].xml': contentTypes(types),
+              '_rels/.rels': rels([['rId1', 'officeDocument', 'ppt/presentation.xml']]),
+              'ppt/presentation.xml': '$head<p:presentation xmlns:a="$nsA" xmlns:r="$relBase" xmlns:p="$nsP">'
+                  '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
+                  '<p:sldIdLst>$ids</p:sldIdLst><p:sldSz cx="$w" cy="$h"/><p:notesSz cx="$w" cy="$h"/></p:presentation>',
+              'ppt/_rels/presentation.xml.rels': rels(links),
+              'ppt/slideMasters/slideMaster1.xml': '$head<p:sldMaster xmlns:a="$nsA" xmlns:r="$relBase" xmlns:p="$nsP">'
+                  '<p:cSld><p:spTree>$emptyTree</p:spTree></p:cSld>'
+                  '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" '
+                  'accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+                  '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst></p:sldMaster>',
+              'ppt/slideMasters/_rels/slideMaster1.xml.rels': rels([
+                ['rId1', 'slideLayout', '../slideLayouts/slideLayout1.xml'],
+                ['rId2', 'theme', '../theme/theme1.xml'],
+              ]),
+              'ppt/slideLayouts/slideLayout1.xml': '$head<p:sldLayout xmlns:a="$nsA" xmlns:r="$relBase" xmlns:p="$nsP" type="blank">'
+                  '<p:cSld><p:spTree>$emptyTree</p:spTree></p:cSld></p:sldLayout>',
+              'ppt/slideLayouts/_rels/slideLayout1.xml.rels': rels([
+                ['rId1', 'slideMaster', '../slideMasters/slideMaster1.xml'],
+              ]),
+              'ppt/theme/theme1.xml': theme(),
+              ...parts,
+            });
+          }
+          EOF
+          cat > app/lib/photo.dart <<'EOF'
+          import 'dart:io';
+          import 'dart:math';
+          import 'dart:ui' as ui;
+
+          import 'package:image/image.dart' as img;
+
+          Future<void> stampPhoto(String source, String target, List<String> lines) async {
+            final codec = await ui.instantiateImageCodec(await File(source).readAsBytes());
+            final photo = (await codec.getNextFrame()).image;
+            final width = photo.width.toDouble();
+            final height = photo.height.toDouble();
+            final size = min(width, height) * 0.035;
+
+            final recorder = ui.PictureRecorder();
+            final canvas = ui.Canvas(recorder);
+            canvas.drawImage(photo, ui.Offset.zero, ui.Paint());
+
+            final builder = ui.ParagraphBuilder(ui.ParagraphStyle(fontSize: size))
+              ..pushStyle(ui.TextStyle(color: const ui.Color(0xFFFFFFFF)))
+              ..addText(lines.join('\n'));
+            final text = builder.build()..layout(ui.ParagraphConstraints(width: width - size * 2));
+            final top = height - text.height - size;
+            canvas.drawRect(
+              ui.Rect.fromLTWH(0, top - size * 0.5, width, text.height + size * 1.5),
+              ui.Paint()..color = const ui.Color(0x99000000),
+            );
+            canvas.drawParagraph(text, ui.Offset(size, top));
+
+            final result = await recorder.endRecording().toImage(photo.width, photo.height);
+            final data = (await result.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+            final jpg = img.encodeJpg(
+              img.Image.fromBytes(width: photo.width, height: photo.height, bytes: data.buffer, numChannels: 4),
+              quality: 90,
+            );
+            await File(target).writeAsBytes(jpg);
+          }
+          EOF
+          cat > app/lib/main.dart <<'EOF'
+          import 'dart:io';
+
+          import 'package:flutter/material.dart';
+          import 'package:gal/gal.dart';
+          import 'package:geolocator/geolocator.dart';
+          import 'package:google_mlkit_document_scanner/google_mlkit_document_scanner.dart';
+          import 'package:image_picker/image_picker.dart';
+          import 'package:open_filex/open_filex.dart';
+          import 'package:path_provider/path_provider.dart';
+          import 'package:share_plus/share_plus.dart';
+
+          import 'export.dart';
+          import 'photo.dart';
+
+          void main() => runApp(const ScannerApp());
+
+          class ScannerApp extends StatelessWidget {
+            const ScannerApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: 'Ultra Scanner',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
+                home: const HomePage(),
+              );
+            }
+          }
+
+          class HomePage extends StatefulWidget {
+            const HomePage({super.key});
+
+            @override
+            State<HomePage> createState() => _HomePageState();
+          }
+
+          class _HomePageState extends State<HomePage> {
+            List<File> files = [];
+            bool busy = false;
+
+            @override
+            void initState() {
+              super.initState();
+              load();
+            }
+
+            Future<Directory> folder() async {
+              final base = await getApplicationDocumentsDirectory();
+              return Directory('${base.path}/scans').create(recursive: true);
+            }
+
+            Future<void> load() async {
+              final dir = await folder();
+              final list = dir
+                  .listSync()
+                  .whereType<File>()
+                  .where((f) => f.path.endsWith('.pdf'))
+                  .toList()
+                ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+              if (mounted) setState(() => files = list);
+            }
+
+            String nameOf(File f) => f.path.split('/').last;
+
+            void message(String text) {
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+            }
+
+            Future<void> scan() async {
+              setState(() => busy = true);
+              final scanner = DocumentScanner(
+                options: DocumentScannerOptions(
+                  documentFormats: {DocumentFormat.pdf, DocumentFormat.jpeg},
+                  mode: ScannerMode.full,
+                  pageLimit: 200,
+                  isGalleryImport: true,
+                ),
+              );
+              try {
+                final result = await scanner.scanDocument();
+                final uri = result.pdf?.uri;
+                final images = <String>[...?result.images];
+                if (uri == null) return;
+                final now = DateTime.now().toString().substring(0, 19);
+                final name = await askName('Scan ${now.replaceAll(':', '-')}');
+                final dir = await folder();
+                var base = '${dir.path}/$name';
+                for (var i = 2; File('$base.pdf').existsSync(); i++) {
+                  base = '${dir.path}/$name ($i)';
+                }
+                final pageDir = await Directory('$base.pages').create();
+                for (var i = 0; i < images.length; i++) {
+                  final number = '${i + 1}'.padLeft(3, '0');
+                  await File(local(images[i])).copy('${pageDir.path}/$number.jpg');
+                }
+                await File(local(uri)).copy('$base.pdf');
+                await load();
+              } catch (e) {
+                if (!e.toString().toLowerCase().contains('cancel')) {
+                  message('Scan failed: $e');
+                }
+              } finally {
+                await scanner.close();
+                if (mounted) setState(() => busy = false);
+              }
+            }
+
+            Future<String> askName(String suggestion) async {
+              final input = TextEditingController(text: suggestion);
+              final typed = await showDialog<String>(
+                context: context,
+                barrierDismissible: false,
+                builder: (context) => AlertDialog(
+                  title: const Text('PDF name'),
+                  content: TextField(controller: input, autofocus: true),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, input.text),
+                      child: const Text('Save'),
+                    ),
+                  ],
+                ),
+              );
+              final clean = (typed ?? '').replaceAll(RegExp(r'[\\/:*?"<>|]'), '').trim();
+              return clean.isEmpty ? suggestion : clean;
+            }
+
+            String local(String path) =>
+                path.startsWith('file:') ? Uri.parse(path).toFilePath() : path;
+
+            Directory pagesOf(File f) =>
+                Directory('${f.path.substring(0, f.path.length - 4)}.pages');
+
+            Future<void> export(File pdf, String kind, bool open) async {
+              setState(() => busy = true);
+              try {
+                var out = pdf.path;
+                if (kind != 'pdf') {
+                  final dir = pagesOf(pdf);
+                  final pages = dir.existsSync()
+                      ? (dir.listSync().map((e) => e.path).toList()..sort())
+                      : <String>[];
+                  if (pages.isEmpty) {
+                    message('Please scan this document again');
+                    return;
+                  }
+                  final tmp = await getTemporaryDirectory();
+                  final title = nameOf(pdf);
+                  final stem = '${tmp.path}/${title.substring(0, title.length - 4)}';
+                  if (kind == 'word') {
+                    out = '$stem.docx';
+                    await wordImages(out, pages);
+                  } else if (kind == 'text') {
+                    out = '$stem text.docx';
+                    await wordText(out, pages);
+                  } else if (kind == 'excel') {
+                    out = '$stem.xlsx';
+                    await excel(out, pages);
+                  } else {
+                    out = '$stem.pptx';
+                    await powerPoint(out, pages);
+                  }
+                }
+                if (open) {
+                  final result = await OpenFilex.open(out);
+                  if (result.type != ResultType.done) {
+                    message('No app on this phone can open this file');
+                  }
+                } else {
+                  await SharePlus.instance.share(ShareParams(files: [XFile(out)]));
+                }
+              } catch (e) {
+                message('Failed: $e');
+              } finally {
+                if (mounted) setState(() => busy = false);
+              }
+            }
+
+            void formats(File f) {
+              const kinds = {
+                'pdf': 'PDF',
+                'word': 'Word (page photos)',
+                'text': 'Word (editable text, English)',
+                'excel': 'Excel (English text)',
+                'ppt': 'PowerPoint',
+              };
+              showModalBottomSheet(
+                context: context,
+                builder: (sheet) => SafeArea(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final kind in kinds.entries)
+                        ListTile(
+                          title: Text(kind.value),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              TextButton(
+                                onPressed: () {
+                                  Navigator.pop(sheet);
+                                  export(f, kind.key, true);
+                                },
+                                child: const Text('Open'),
+                              ),
+                              TextButton(
+                                onPressed: () {
+                                  Navigator.pop(sheet);
+                                  export(f, kind.key, false);
+                                },
+                                child: const Text('Share'),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Future<Position> locate() async {
+              if (!await Geolocator.isLocationServiceEnabled()) {
+                throw 'Please turn on Location (GPS)';
+              }
+              var permission = await Geolocator.checkPermission();
+              if (permission == LocationPermission.denied) {
+                permission = await Geolocator.requestPermission();
+              }
+              if (permission == LocationPermission.denied ||
+                  permission == LocationPermission.deniedForever) {
+                throw 'Location permission is needed for GPS photos';
+              }
+              return Geolocator.getCurrentPosition(
+                locationSettings: const LocationSettings(
+                  accuracy: LocationAccuracy.high,
+                  timeLimit: Duration(seconds: 40),
+                ),
+              );
+            }
+
+            Future<void> takePhoto(bool gps) async {
+              setState(() => busy = true);
+              try {
+                final position = gps ? await locate() : null;
+                final shot = await ImagePicker().pickImage(
+                  source: ImageSource.camera,
+                  maxWidth: 2400,
+                  maxHeight: 2400,
+                  imageQuality: 92,
+                );
+                if (shot == null) return;
+                final now = DateTime.now().toString().substring(0, 19);
+                final lines = [
+                  now,
+                  if (position != null)
+                    'Lat ${position.latitude.toStringAsFixed(6)}, '
+                        'Lon ${position.longitude.toStringAsFixed(6)} '
+                        '(±${position.accuracy.round()} m)',
+                ];
+                final tmp = await getTemporaryDirectory();
+                final out = '${tmp.path}/Ultra ${now.replaceAll(':', '-')}.jpg';
+                await stampPhoto(shot.path, out, lines);
+                await showPhoto(out);
+              } catch (e) {
+                message('Photo failed: $e');
+              } finally {
+                if (mounted) setState(() => busy = false);
+              }
+            }
+
+            Future<void> showPhoto(String path) async {
+              if (!mounted) return;
+              await showDialog<void>(
+                context: context,
+                builder: (dialog) => AlertDialog(
+                  content: Image.file(File(path)),
+                  actions: [
+                    TextButton(
+                      onPressed: () async {
+                        try {
+                          await Gal.putImage(path);
+                          message('Saved to Gallery');
+                        } catch (e) {
+                          message('Could not save: $e');
+                        }
+                      },
+                      child: const Text('Save to Gallery'),
+                    ),
+                    TextButton(
+                      onPressed: () => SharePlus.instance.share(ShareParams(files: [XFile(path)])),
+                      child: const Text('Share'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(dialog),
+                      child: const Text('Close'),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            void photoOptions() {
+              showModalBottomSheet(
+                context: context,
+                builder: (sheet) => SafeArea(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ListTile(
+                        leading: const Icon(Icons.location_on),
+                        title: const Text('With GPS (location + time)'),
+                        onTap: () {
+                          Navigator.pop(sheet);
+                          takePhoto(true);
+                        },
+                      ),
+                      ListTile(
+                        leading: const Icon(Icons.access_time),
+                        title: const Text('Without GPS (time only)'),
+                        onTap: () {
+                          Navigator.pop(sheet);
+                          takePhoto(false);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Future<void> remove(File f) async {
+              final yes = await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  title: const Text('Delete?'),
+                  content: Text(nameOf(f)),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('No'),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('Delete'),
+                    ),
+                  ],
+                ),
+              );
+              if (yes == true) {
+                await f.delete();
+                if (pagesOf(f).existsSync()) await pagesOf(f).delete(recursive: true);
+                await load();
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(title: const Text('Ultra Scanner')),
+                body: busy
+                  ? const Center(child: CircularProgressIndicator())
+                  : files.isEmpty
+                    ? const Center(child: Text('Tap Scan to start'))
+                    : ListView.builder(
+                        padding: const EdgeInsets.only(bottom: 160),
+                        itemCount: files.length,
+                        itemBuilder: (context, i) {
+                          final f = files[i];
+                          return ListTile(
+                            leading: const Icon(Icons.picture_as_pdf),
+                            title: Text(nameOf(f)),
+                            subtitle: Text('${(f.lengthSync() / 1024).round()} KB'),
+                            onTap: busy ? null : () => formats(f),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(
+                                  icon: const Icon(Icons.share),
+                                  onPressed: busy ? null : () => formats(f),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.delete_outline),
+                                  onPressed: () => remove(f),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                bottomNavigationBar: const SafeArea(
+                  child: Padding(
+                    padding: EdgeInsets.all(12),
+                    child: Text(
+                      'Developed by Team Mini OPMC Badulla',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
+                  ),
+                ),
+                floatingActionButton: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    FloatingActionButton.extended(
+                      heroTag: 'photo',
+                      onPressed: busy ? null : photoOptions,
+                      icon: const Icon(Icons.photo_camera),
+                      label: const Text('GPS Camera'),
+                    ),
+                    const SizedBox(height: 12),
+                    FloatingActionButton.extended(
+                      heroTag: 'scan',
+                      onPressed: busy ? null : scan,
+                      icon: const Icon(Icons.document_scanner),
+                      label: const Text('Scan'),
+                    ),
+                  ],
+                ),
+              );
+            }
+          }
+          EOF
+
+      - name: Build APK
+        run: cd app && flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UltraScanner-APK
+          path: app/build/app/outputs/flutter-apk/app-release.apk
